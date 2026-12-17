@@ -267,6 +267,25 @@ out:
     return result;
 }
 
+static uint32_t scripting_addition_required_attrib(void)
+{
+    NSOperatingSystemVersion os_version = [[NSProcessInfo processInfo] operatingSystemVersion];
+
+    //
+    // NOTE: macOS 27 removed the CoreDockWindows message behind setFrontWindow, which yabai does
+    // not use. macOS 27.2 also removed DPDesktopPictureManager, whose work the Swift move handler
+    // now covers.
+    //
+
+    if (os_version.majorVersion == 27) {
+        uint32_t attrib = OSAX_ATTRIB_ALL & ~OSAX_ATTRIB_SET_WINDOW;
+        if (os_version.minorVersion >= 2) attrib &= ~OSAX_ATTRIB_DPPM;
+        return attrib;
+    }
+
+    return OSAX_ATTRIB_ALL;
+}
+
 static int scripting_addition_perform_validation(void)
 {
     uint32_t attrib = 0;
@@ -279,7 +298,8 @@ static int scripting_addition_perform_validation(void)
     }
 
     if (string_equals(version, OSAX_VERSION)) {
-        if ((attrib & OSAX_ATTRIB_ALL) == OSAX_ATTRIB_ALL) {
+        uint32_t required = scripting_addition_required_attrib();
+        if ((attrib & required) == required) {
             notify("scripting-addition", "payload v%s", version);
             return 0;
         }

@@ -57,6 +57,8 @@ extern CGError SLSOrderWindow(int cid, uint32_t wid, int order, uint32_t rel_wid
 extern void SLSManagedDisplaySetCurrentSpace(int cid, CFStringRef display_ref, uint64_t sid);
 extern uint64_t SLSManagedDisplayGetCurrentSpace(int cid, CFStringRef display_ref);
 extern CFStringRef SLSCopyManagedDisplayForSpace(int cid, uint64_t sid);
+extern CFArrayRef SLSCopyManagedDisplaySpaces(int cid);
+extern CGError SLSMoveManagedSpaceToDisplayIndex(int cid, uint64_t sid, CFStringRef display_uuid, uint32_t index);
 extern void SLSMoveWindowsToManagedSpace(int cid, CFArrayRef window_list, uint64_t sid);
 extern void SLSShowSpaces(int cid, CFArrayRef space_list);
 extern void SLSHideSpaces(int cid, CFArrayRef space_list);
@@ -86,6 +88,20 @@ static uint64_t move_space_fp;
 static uint64_t set_front_window_fp;
 static uint64_t animation_time_addr;
 static bool macOSSequoia;
+
+//
+// NOTE: Since macOS 27.2, move_space_fp is a Swift method of the Dock spaces controller that takes
+// the display UUID as a Swift String. Strings are created with String(cString:) and released through
+// the Swift runtime; both are resolved when the payload loads.
+//
+
+static bool space_move_uses_swift_handler;
+
+struct swift_string { uint64_t bits; void *object; };
+typedef struct swift_string (*swift_string_create_call)(const char *cstring) __attribute__((swiftcall));
+typedef void (*swift_bridge_object_release_call)(void *object);
+static swift_string_create_call swift_string_create;
+static swift_bridge_object_release_call swift_bridge_object_release;
 
 static pthread_t daemon_thread;
 static int daemon_sockfd;
@@ -256,9 +272,13 @@ static bool verify_os_version(NSOperatingSystemVersion os_version)
         NSLog(@"[yabai-sa] Detected Tahoe Preview... flagging 'macOSSequoia=true.'");
         macOSSequoia = true;
         return true; // Tahoe preview
+    } else if (os_version.majorVersion == 27) {
+        macOSSequoia = true;
+        space_move_uses_swift_handler = os_version.minorVersion >= 2;
+        return true; // Golden Gate 27.0
     }
 
-    NSLog(@"[yabai-sa] spaces functionality is only supported on macOS Monterey 12.0.0+, and Ventura 13.0.0+, Sonoma 14.0.0+, and Sequoia 15.0");
+    NSLog(@"[yabai-sa] spaces functionality is only supported on macOS Monterey 12.0.0+, and Ventura 13.0.0+, Sonoma 14.0.0+, Sequoia 15.0, Tahoe 26.0 and Golden Gate 27.0");
 #endif
 
     return false;
@@ -362,6 +382,15 @@ static void init_instances()
 #endif
     }
 
+    if (space_move_uses_swift_handler && move_space_fp) {
+        swift_string_create = (swift_string_create_call) dlsym(RTLD_DEFAULT, "$sSS7cStringSSSPys4Int8VG_tcfC");
+        swift_bridge_object_release = (swift_bridge_object_release_call) dlsym(RTLD_DEFAULT, "swift_bridgeObjectRelease");
+        if (!swift_string_create || !swift_bridge_object_release) {
+            NSLog(@"[yabai-sa] failed to resolve the Swift runtime; moving spaces will not work!");
+            move_space_fp = 0;
+        }
+    }
+
     uint64_t set_front_window_addr = hex_find_seq(baseaddr + get_set_front_window_offset(os_version), get_set_front_window_pattern(os_version));
     if (set_front_window_addr == 0x0) {
         NSLog(@"[yabai-sa] failed to get pointer to setFrontWindow function..");
@@ -431,6 +460,8 @@ static inline id display_space_for_display_uuid(CFStringRef display_uuid)
             id display_source_space = get_ivar_value(display_space, "_currentSpace");
             uint64_t sid = get_space_id(display_source_space);
             CFStringRef uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), sid);
+            if (!uuid) continue;
+
             bool match = CFEqual(uuid, display_uuid);
             CFRelease(uuid);
             if (match) {
@@ -457,9 +488,92 @@ static inline id display_space_for_space_with_id(uint64_t space_id)
     return nil;
 }
 
+//
+// NOTE: Since macOS 27, Mission Control runs in WindowManager.app. It moves a space in WindowServer
+// and then reports the move to the Dock, whose handler brings the Dock's own model of the spaces in
+// line. On 27.2+ the payload does the same: SLSMoveManagedSpaceToDisplayIndex, then that handler on
+// the main queue. When the handler rejects the change, the Dock rebuilds its spaces from WindowServer
+// with refreshSpacesIfNeeded; so do we.
+//
+
+typedef uint64_t (*space_moved_to_display_call)(uint64_t space_id, uint64_t display_uuid_bits, void *display_uuid_object, uint64_t after_space_id, uint8_t after_space_is_nil, void *dock_spaces __attribute__((swift_context))) __attribute__((swiftcall));
+
+static bool space_move_index(CFStringRef source_display_uuid, CFStringRef dest_display_uuid, uint64_t space_id, uint64_t after_space_id, uint32_t *index)
+{
+    bool found = false;
+    bool source_keeps_user_space = CFEqual(source_display_uuid, dest_display_uuid);
+
+    CFArrayRef display_spaces_ref = SLSCopyManagedDisplaySpaces(SLSMainConnectionID());
+    if (!display_spaces_ref) return false;
+
+    for (CFIndex i = 0; i < CFArrayGetCount(display_spaces_ref); ++i) {
+        CFDictionaryRef display_ref = CFArrayGetValueAtIndex(display_spaces_ref, i);
+        CFStringRef identifier = CFDictionaryGetValue(display_ref, CFSTR("Display Identifier"));
+        if (!identifier) continue;
+
+        bool is_source = CFEqual(identifier, source_display_uuid);
+        bool is_dest = CFEqual(identifier, dest_display_uuid);
+        if (!is_source && !is_dest) continue;
+
+        CFArrayRef spaces_ref = CFDictionaryGetValue(display_ref, CFSTR("Spaces"));
+        if (!spaces_ref) continue;
+
+        //
+        // NOTE: The index is the position space_id takes after the move, counted among the other
+        // spaces of the destination display. A move must also leave a user space on the source.
+        //
+
+        uint32_t position = 0;
+        for (CFIndex j = 0; j < CFArrayGetCount(spaces_ref); ++j) {
+            CFDictionaryRef space_ref = CFArrayGetValueAtIndex(spaces_ref, j);
+            CFNumberRef sid_ref = CFDictionaryGetValue(space_ref, CFSTR("id64"));
+            CFNumberRef type_ref = CFDictionaryGetValue(space_ref, CFSTR("type"));
+
+            uint64_t sid = 0;
+            if (!sid_ref || !CFNumberGetValue(sid_ref, kCFNumberSInt64Type, &sid)) continue;
+            if (sid == space_id) continue;
+
+            int type = -1;
+            if (is_source && type_ref && CFNumberGetValue(type_ref, kCFNumberIntType, &type) && type == 0) {
+                source_keeps_user_space = true;
+            }
+
+            if (!is_dest) continue;
+
+            ++position;
+            if (sid == after_space_id) {
+                *index = position;
+                found = true;
+            }
+        }
+    }
+
+    CFRelease(display_spaces_ref);
+    return found && source_keeps_user_space;
+}
+
+static void space_move_to_display_index(uint64_t source_space_id, uint64_t dest_space_id, CFStringRef dest_display_uuid, uint32_t index)
+{
+    char uuid[64];
+    if (!CFStringGetCString(dest_display_uuid, uuid, sizeof(uuid), kCFStringEncodingUTF8)) return;
+    struct swift_string display_uuid = swift_string_create(uuid);
+
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        SLSMoveManagedSpaceToDisplayIndex(SLSMainConnectionID(), source_space_id, dest_display_uuid, index);
+
+        uint64_t applied = ((space_moved_to_display_call) move_space_fp)(source_space_id, display_uuid.bits, display_uuid.object, dest_space_id, 0, dock_spaces);
+        swift_bridge_object_release(display_uuid.object);
+
+        if (!(applied & 1) && [dock_spaces respondsToSelector:@selector(refreshSpacesIfNeeded)]) {
+            ((void (*)(id, SEL)) objc_msgSend)(dock_spaces, @selector(refreshSpacesIfNeeded));
+        }
+    });
+}
+
 static void do_space_move(char *message)
 {
-    if (dock_spaces == nil || dp_desktop_picture_manager == nil || move_space_fp == 0) return;
+    if (dock_spaces == nil || move_space_fp == 0) return;
+    if (!space_move_uses_swift_handler && dp_desktop_picture_manager == nil) return;
 
     uint64_t source_space_id, dest_space_id, source_prev_space_id;
     unpack(source_space_id);
@@ -470,18 +584,34 @@ static void do_space_move(char *message)
     unpack(focus_dest_space);
 
     CFStringRef source_display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), source_space_id);
-    id source_space = space_for_display_with_id(source_display_uuid, source_space_id);
-    id source_display_space = display_space_for_display_uuid(source_display_uuid);
+    if (!source_display_uuid) return;
 
     CFStringRef dest_display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), dest_space_id);
-    id dest_space = space_for_display_with_id(dest_display_uuid, dest_space_id);
-    unsigned dest_display_id = ((unsigned (*)(id, SEL, id)) objc_msgSend)(dock_spaces, @selector(displayIDForSpace:), dest_space);
+    if (!dest_display_uuid) {
+        CFRelease(source_display_uuid);
+        return;
+    }
+
+    uint32_t dest_index = 0;
+    if (space_move_uses_swift_handler && !space_move_index(source_display_uuid, dest_display_uuid, source_space_id, dest_space_id, &dest_index)) {
+        goto out;
+    }
+
+    id source_space = space_for_display_with_id(source_display_uuid, source_space_id);
+    id source_display_space = display_space_for_display_uuid(source_display_uuid);
     id dest_display_space = display_space_for_display_uuid(dest_display_uuid);
 
+    //
+    // NOTE: The Dock expects every display to have a current space; never store nil there,
+    // e.g. when source_prev_space_id is not a space of the source display.
+    //
+
     if (source_prev_space_id) {
+        id new_source_space = space_for_display_with_id(source_display_uuid, source_prev_space_id);
+        if (!new_source_space) goto out;
+
         NSArray *ns_source_space = @[ @(source_space_id) ];
         NSArray *ns_dest_space = @[ @(source_prev_space_id) ];
-        id new_source_space = space_for_display_with_id(source_display_uuid, source_prev_space_id);
         SLSShowSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_dest_space);
         SLSHideSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_source_space);
         SLSManagedDisplaySetCurrentSpace(SLSMainConnectionID(), source_display_uuid, source_prev_space_id);
@@ -490,16 +620,23 @@ static void do_space_move(char *message)
         [ns_source_space release];
     }
 
-    asm__call_move_space(source_space, dest_space, dest_display_uuid, dock_spaces, move_space_fp);
+    if (space_move_uses_swift_handler) {
+        space_move_to_display_index(source_space_id, dest_space_id, dest_display_uuid, dest_index);
+    } else {
+        id dest_space = space_for_display_with_id(dest_display_uuid, dest_space_id);
+        unsigned dest_display_id = ((unsigned (*)(id, SEL, id)) objc_msgSend)(dock_spaces, @selector(displayIDForSpace:), dest_space);
 
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        ((void (*)(id, SEL, id, unsigned, CFStringRef)) objc_msgSend)(dp_desktop_picture_manager, @selector(moveSpace:toDisplay:displayUUID:), source_space, dest_display_id, dest_display_uuid);
-    });
+        asm__call_move_space(source_space, dest_space, dest_display_uuid, dock_spaces, move_space_fp);
 
-    if (focus_dest_space) {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            ((void (*)(id, SEL, id, unsigned, CFStringRef)) objc_msgSend)(dp_desktop_picture_manager, @selector(moveSpace:toDisplay:displayUUID:), source_space, dest_display_id, dest_display_uuid);
+        });
+    }
+
+    if (focus_dest_space && source_space) {
         uint64_t new_source_space_id = SLSManagedDisplayGetCurrentSpace(SLSMainConnectionID(), source_display_uuid);
         id new_source_space = space_for_display_with_id(source_display_uuid, new_source_space_id);
-        set_ivar_value(source_display_space, "_currentSpace", [new_source_space retain]);
+        if (new_source_space) set_ivar_value(source_display_space, "_currentSpace", [new_source_space retain]);
 
         NSArray *ns_dest_monitor_space = @[ @(dest_space_id) ];
         SLSHideSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_dest_monitor_space);
@@ -508,6 +645,7 @@ static void do_space_move(char *message)
         [ns_dest_monitor_space release];
     }
 
+out:
     CFRelease(source_display_uuid);
     CFRelease(dest_display_uuid);
 }
@@ -521,10 +659,17 @@ static void do_space_destroy(char *message)
     unpack(space_id);
 
     CFStringRef display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), space_id);
+    if (!display_uuid) return;
+
     uint64_t active_space_id = SLSManagedDisplayGetCurrentSpace(SLSMainConnectionID(), display_uuid);
 
     id space = space_for_display_with_id(display_uuid, space_id);
     id display_space = display_space_for_display_uuid(display_uuid);
+
+    if (space == nil || display_space == nil) {
+        CFRelease(display_uuid);
+        return;
+    }
 
     dispatch_sync(dispatch_get_main_queue(), ^{
         ((remove_space_call) remove_space_fp)(space, display_space, dock_spaces, space_id, space_id);
@@ -547,14 +692,39 @@ static void do_space_create(char *message)
     unpack(space_id);
 
     CFStringRef __block display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), space_id);
+    if (!display_uuid) return;
+
     dispatch_sync(dispatch_get_main_queue(), ^{
-        id new_space = macOSSequoia
-                     ? [[objc_getClass("ManagedSpace") alloc] init]
-                     : [[objc_getClass("Dock.ManagedSpace") alloc] init];
         id display_space = display_space_for_display_uuid(display_uuid);
-        asm__call_add_space(new_space, display_space, add_space_fp);
+        if (display_space != nil) {
+            id new_space = macOSSequoia
+                         ? [[objc_getClass("ManagedSpace") alloc] init]
+                         : [[objc_getClass("Dock.ManagedSpace") alloc] init];
+            asm__call_add_space(new_space, display_space, add_space_fp);
+        }
         CFRelease(display_uuid);
     });
+}
+
+static inline id current_space_for_display(CFStringRef display_uuid, uint64_t space_id)
+{
+    SEL selector = macOSSequoia ? @selector(currentSpaceForDisplayUUID:) : @selector(currentSpaceforDisplayUUID:);
+    if ([dock_spaces respondsToSelector:selector]) {
+        return ((id (*)(id, SEL, CFStringRef)) objc_msgSend)(dock_spaces, selector, display_uuid);
+    }
+
+    //
+    // NOTE: macOS 27.2 replaced currentSpaceForDisplayUUID: with currentSpaceForDisplay:,
+    // which takes a CGDirectDisplayID instead of the display uuid.
+    //
+
+    if ([dock_spaces respondsToSelector:@selector(displayForSPID:)] &&
+        [dock_spaces respondsToSelector:@selector(currentSpaceForDisplay:)]) {
+        uint32_t display_id = ((uint32_t (*)(id, SEL, uint64_t)) objc_msgSend)(dock_spaces, @selector(displayForSPID:), space_id);
+        return ((id (*)(id, SEL, uint32_t)) objc_msgSend)(dock_spaces, @selector(currentSpaceForDisplay:), display_id);
+    }
+
+    return nil;
 }
 
 static void do_space_focus(char *message)
@@ -566,9 +736,9 @@ static void do_space_focus(char *message)
 
     if (dest_space_id) {
         CFStringRef dest_display = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), dest_space_id);
-        id source_space = macOSSequoia
-                        ? ((id (*)(id, SEL, CFStringRef)) objc_msgSend)(dock_spaces, @selector(currentSpaceForDisplayUUID:), dest_display)
-                        : ((id (*)(id, SEL, CFStringRef)) objc_msgSend)(dock_spaces, @selector(currentSpaceforDisplayUUID:), dest_display);
+        if (!dest_display) return;
+
+        id source_space = current_space_for_display(dest_display, dest_space_id);
         uint64_t source_space_id = get_space_id(source_space);
 
         if (source_space_id != dest_space_id) {

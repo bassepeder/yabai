@@ -12,6 +12,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Fixed synthesized window focus event [#2816](https://github.com/asmvik/yabai/issues/2816) [#1355](https://github.com/asmvik/yabai/issues/1355)
 - Fixed mission control detection for macOS 27 Golden Gate [#2851](https://github.com/asmvik/yabai/issues/2851) [#2856](https://github.com/asmvik/yabai/issues/2856)
 - Apply macOS Tahoe compatibility fixes to macOS 27 Golden Gate
+- Update scripting-addition for macOS 27 Apple Silicon arm64e (space focus, create, destroy and animation removal) [#2802](https://github.com/asmvik/yabai/issues/2802)
+- Move spaces on macOS 27.2 through the Dock's Swift space-move handler [#2802](https://github.com/asmvik/yabai/issues/2802) [#2832](https://github.com/asmvik/yabai/issues/2832)
+- `--load-sa` no longer exits with an error on macOS 27 because of Dock hooks that no longer exist
+- Release the synthesized gesture guard when a gesture space focus fails
+- Move windows between spaces through the scripting addition first on macOS 27, since WindowManager in 27.3 rejects the bridged move [#2853](https://github.com/asmvik/yabai/issues/2853)
 - Fixed scripting-addition *add_space* pattern for macOS 26.6 Apple Silicon arm64 [#2799](https://github.com/asmvik/yabai/issues/2799)
 - Fixed minor memory leak on space destruction, and added a few missing null checks to SkyLight API calls [#2791](https://github.com/asmvik/yabai/issues/2791)
 

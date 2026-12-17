@@ -664,6 +664,20 @@ uint64_t space_manager_active_space(void)
 
 void space_manager_move_window_list_to_space(uint64_t sid, uint32_t *window_list, int window_count)
 {
+    //
+    // NOTE: WindowManager in macOS 27.3 rejects every bridged window operation from a client, while
+    // SkyLight still exports the entry point and the call still returns. A move issued from the Dock's
+    // connection still works, so on macOS 27 try the scripting addition first. Earlier versions keep
+    // their order: the bridge still works there.
+    //
+    // :Attribution
+    // https://github.com/asmvik/yabai/issues/2853
+    // https://github.com/asmvik/yabai/issues/2832 (LCS-Dev-Ergos)
+    //
+
+    bool sa_first = workspace_is_macos_goldengate();
+    if (sa_first && scripting_addition_move_window_list_to_space(sid, window_list, window_count)) return;
+
     if (SLSPerformAsynchronousBridgedWindowManagementOperation) {
         CFArrayRef window_list_ref = cfarray_of_cfnumbers(window_list, sizeof(uint32_t), window_count, kCFNumberSInt32Type);
         Class cls = objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation");
@@ -676,7 +690,7 @@ void space_manager_move_window_list_to_space(uint64_t sid, uint32_t *window_list
         CFArrayRef window_list_ref = cfarray_of_cfnumbers(window_list, sizeof(uint32_t), window_count, kCFNumberSInt32Type);
         SLSMoveWindowsToManagedSpace(g_connection, window_list_ref, sid);
         CFRelease(window_list_ref);
-    } else if (!scripting_addition_move_window_list_to_space(sid, window_list, window_count)) {
+    } else if (sa_first || !scripting_addition_move_window_list_to_space(sid, window_list, window_count)) {
         SLSSpaceSetCompatID(g_connection, sid, 0x79616265);
         SLSSetWindowListWorkspace(g_connection, window_list, window_count, 0x79616265);
         SLSSpaceSetCompatID(g_connection, sid, 0x0);
@@ -685,23 +699,7 @@ void space_manager_move_window_list_to_space(uint64_t sid, uint32_t *window_list
 
 void space_manager_move_window_to_space(uint64_t sid, struct window *window)
 {
-    if (SLSPerformAsynchronousBridgedWindowManagementOperation) {
-        CFArrayRef window_list_ref = cfarray_of_cfnumbers(&window->id, sizeof(uint32_t), 1, kCFNumberSInt32Type);
-        Class cls = objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation");
-        SEL sel = sel_registerName("initWithWindows:spaceID:");
-        id operation = ((id (*)(id, SEL, id, uint64_t))objc_msgSend)([cls alloc], sel, (__bridge id)window_list_ref, sid);
-        SLSPerformAsynchronousBridgedWindowManagementOperation(operation);
-        [operation release];
-        CFRelease(window_list_ref);
-    } else if (!workspace_use_macos_space_workaround()) {
-        CFArrayRef window_list_ref = cfarray_of_cfnumbers(&window->id, sizeof(uint32_t), 1, kCFNumberSInt32Type);
-        SLSMoveWindowsToManagedSpace(g_connection, window_list_ref, sid);
-        CFRelease(window_list_ref);
-    } else if (!scripting_addition_move_window_to_space(sid, window->id)) {
-        SLSSpaceSetCompatID(g_connection, sid, 0x79616265);
-        SLSSetWindowListWorkspace(g_connection, &window->id, 1, 0x79616265);
-        SLSSpaceSetCompatID(g_connection, sid, 0x0);
-    }
+    space_manager_move_window_list_to_space(sid, &window->id, 1);
 }
 
 static inline uint64_t space_manager_find_first_user_space_for_display(uint32_t did)
@@ -928,6 +926,7 @@ bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
 {
     int cur_index = space_manager_mission_control_index(display_space_id(new_did));
     int new_index = space_manager_mission_control_index(new_sid);
+    if (!cur_index || !new_index) return false;
 
     int count = abs(new_index - cur_index);
     if (count == 0) {
@@ -945,6 +944,14 @@ bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
     bool focus_display = cur_did != new_did;
     if (focus_display) CGWarpMouseCursorPosition(point);
 
+    if (space_gesture_requires_payload()) {
+        if (!space_gesture_perform(new_index > cur_index ? 1 : -1, count)) {
+            __atomic_store_n(&__pending_synthesized_gesture, false, __ATOMIC_RELEASE);
+            return false;
+        }
+        goto focused;
+    }
+
     //
     // NOTE(asmvik): MacOS does not have an API that allows for space activation.
     // However, we can synthesize a sequence of high velocity gestures to skip the
@@ -957,7 +964,10 @@ bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
     //
 
     CGEventRef event_dock_control = CGEventCreate(NULL);
-    if (!event_dock_control) return false;
+    if (!event_dock_control) {
+        __atomic_store_n(&__pending_synthesized_gesture, false, __ATOMIC_RELEASE);
+        return false;
+    }
 
     float sign = (new_index - cur_index) > 0 ? 1.0 : -1.0;
     CGEventSetIntegerValueField(event_dock_control, /* kCGSEventTypeField            */  55, /* kCGSEventDockControl       */ 30);
@@ -974,6 +984,7 @@ bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
     }
     CFRelease(event_dock_control);
 
+focused:
     if (focus_display) {
         display_manager_set_active_display_id(new_did);
         if (space_manager_active_space() != new_sid) {
@@ -1006,7 +1017,7 @@ enum space_op_error space_manager_focus_space(uint64_t sid)
             display_manager_focus_display(new_did, sid);
         }
     } else {
-        space_manager_focus_space_using_gesture(new_did, sid);
+        if (!space_manager_focus_space_using_gesture(new_did, sid)) return SPACE_OP_ERROR_GESTURE;
     }
 
     return SPACE_OP_ERROR_SUCCESS;
